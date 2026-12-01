@@ -1,0 +1,9 @@
+/target/
+*.log
+*.bak
+*.zip
+*.7z
+*.swp
+*~
+.env
+.git-credentials
