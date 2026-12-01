@@ -7,3 +7,12 @@
 *~
 .env
 .git-credentials
+
+# Build and diagnostic artifacts
+/target/
+__pycache__/
+*.pyc
+*.log
+*.tar.gz
+*.7z
+*.zip

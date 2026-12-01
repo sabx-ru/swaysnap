@@ -1,6 +1,6 @@
-//! Privileged, read-only input broker. Only fixed button-state tokens leave stdout.
+//! Privileged, read-only input broker. Only fixed gesture tokens leave stdout.
 use libc::{c_char,c_int,c_uint,c_void,dev_t};
-use std::{collections::HashSet,ffi::CStr,io::{self,Write}};
+use std::{collections::HashSet,ffi::CStr,io::{self,Write},time::{Duration,Instant}};
 type P=*mut c_void;
 #[repr(C)]
 struct Interface {
@@ -70,8 +70,8 @@ impl Drop for Event{fn drop(&mut self){unsafe{libinput_event_destroy(self.0);}}}
 #[derive(Default)]
 struct Buttons {held:HashSet<(usize,u32)>,active:bool}
 #[derive(Debug,PartialEq,Eq)]
-enum Signal{Press,Release,Cancel}
-impl Signal{fn token(&self)->&'static str{match self{Self::Press=>"press",Self::Release=>"release",Self::Cancel=>"cancel"}}}
+enum Signal{Press,Release,Cancel,Motion}
+impl Signal{fn token(&self)->&'static str{match self{Self::Press=>"press",Self::Release=>"release",Self::Cancel=>"cancel",Self::Motion=>"motion"}}}
 impl Buttons{
     fn change(&mut self,device:usize,button:u32,pressed:bool)->Option<Signal>{
         let key=(device,button);
@@ -84,10 +84,28 @@ impl Buttons{
         }
         None
     }
+    fn motion(&self)->bool {self.active}
     fn remove(&mut self,device:usize)->Option<Signal>{
         let touched=self.held.iter().any(|(d,_)|*d==device);
         self.held.retain(|(d,_)|*d!=device);
         if touched&&self.active {self.active=false;Some(Signal::Cancel)}else{None}
+    }
+}
+// Coalesce pointer activity without transmitting coordinates or event counts.
+// Keep a trailing notification even when the final motion falls in the throttle window.
+const MOTION_INTERVAL:Duration=Duration::from_millis(30);
+#[derive(Default)]
+struct Motion { pending:bool, last:Option<Instant> }
+impl Motion {
+    fn note(&mut self) {self.pending=true;}
+    fn reset(&mut self) {*self=Self::default();}
+    fn deadline(&self,now:Instant)->Option<Instant> {
+        self.pending.then(||self.last.map_or(now,|at|at+MOTION_INTERVAL))
+    }
+    fn take(&mut self,now:Instant)->bool {
+        if self.deadline(now).is_some_and(|at|now>=at) {
+            self.pending=false;self.last=Some(now);true
+        }else{false}
     }
 }
 fn emit(out:&mut impl Write,s:Signal)->io::Result<()> {writeln!(out,"{}",s.token())?;out.flush()}
@@ -101,14 +119,15 @@ fn run(debug:bool)->io::Result<()> {unsafe{
     let li=libinput_udev_create_context(&INTERFACE,u.0,u.0);
     if li.is_null(){return Err(io::Error::other("libinput context failed"));}let li=Context(li);
     if libinput_udev_assign_seat(li.0,c"seat0".as_ptr())!=0{return Err(io::Error::other("cannot assign seat0"));}
-    let mut buttons=Buttons::default();let mut out=io::stdout().lock();
-    eprintln!("[INPUT] listening on seat0; automatic pointer discovery; no raw input forwarded");
+    let mut buttons=Buttons::default();let mut motion=Motion::default();let mut out=io::stdout().lock();
+    writeln!(out,"ready-v2")?;out.flush()?;
+    eprintln!("[INPUT] listening on seat0; automatic pointer discovery; no coordinates or raw input forwarded");
     loop{
         if libinput_dispatch(li.0)<0{return Err(io::Error::other("libinput dispatch failed"));}
         loop{
             let e=libinput_get_event(li.0);if e.is_null(){break;}let e=Event(e);
             let kind=libinput_event_get_type(e.0);
-            if !matches!(kind,1|2|402){continue;}
+            if !matches!(kind,1|2|400|401|402){continue;}
             let d=libinput_event_get_device(e.0);if d.is_null(){continue;}
             match kind{
                 1=>{
@@ -119,17 +138,20 @@ fn run(debug:bool)->io::Result<()> {unsafe{
                         if debug||a!=0||b!=0{eprintln!("[INPUT] tap={a}, drag={b} (0=success)");}
                     }
                 },
-                2=>{if debug{eprintln!("[INPUT] removed {}",label(d));}let _=buttons.remove(d as usize);emit(&mut out,Signal::Cancel)?;},
+                2=>{if debug{eprintln!("[INPUT] removed {}",label(d));}let _=buttons.remove(d as usize);buttons.active=false;motion.reset();emit(&mut out,Signal::Cancel)?;},
+                400|401=>{if buttons.motion(){motion.note();}},
                 402=>{
                     let p=libinput_event_get_pointer_event(e.0);if p.is_null(){continue;}
                     let button=libinput_event_pointer_get_button(p);
                     let state=libinput_event_pointer_get_button_state(p);
-                    if let Some(s)=buttons.change(d as usize,button,state==1){if debug{eprintln!("[INPUT] {} {}",label(d),s.token());}emit(&mut out,s)?;}
+                    if let Some(s)=buttons.change(d as usize,button,state==1){motion.reset();if debug{eprintln!("[INPUT] {} {}",label(d),s.token());}emit(&mut out,s)?;}
                 },_=>{}
             }
         }
+        if buttons.motion() && motion.take(Instant::now()){emit(&mut out,Signal::Motion)?;}
+        let timeout=motion.deadline(Instant::now()).map(|at|at.saturating_duration_since(Instant::now()).as_millis() as i32+1).unwrap_or(-1);
         let mut fds=[libc::pollfd{fd:libinput_get_fd(li.0),events:libc::POLLIN,revents:0},libc::pollfd{fd:libc::STDOUT_FILENO,events:0,revents:0}];
-        let n=libc::poll(fds.as_mut_ptr(),2,-1);
+        let n=libc::poll(fds.as_mut_ptr(),2,timeout);
         if n<0{let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::Interrupted{continue;}return Err(e);}
         if fds[1].revents&(libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0{return Ok(());}
         if fds[0].revents&(libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0{return Err(io::Error::other("libinput descriptor failed"));}
@@ -144,6 +166,17 @@ fn main()->io::Result<()> {
     match run(debug){Err(e) if e.kind()==io::ErrorKind::BrokenPipe=>Ok(()),r=>r}
 }
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn motion_only_during_unambiguous_left_hold(){
+        let mut b=Buttons::default();assert!(!b.motion());b.change(1,272,true);assert!(b.motion());
+        b.change(1,273,true);assert!(!b.motion());b.change(1,272,false);b.change(1,273,false);
+        b.change(1,272,true);assert!(b.motion());b.change(1,272,false);assert!(!b.motion());
+    }
+    #[test]fn motion_coalescing_keeps_trailing_notification(){
+        let t=Instant::now();let mut m=Motion::default();assert!(!m.take(t));m.note();assert!(m.take(t));
+        m.note();m.note();assert!(!m.take(t+Duration::from_millis(29)));
+        assert!(m.take(t+MOTION_INTERVAL));assert!(!m.take(t+MOTION_INTERVAL));
+        m.note();m.reset();assert!(!m.take(t+MOTION_INTERVAL*2));
+    }
     #[test]fn ordinary(){let mut b=Buttons::default();assert_eq!(b.change(1,272,true),Some(Signal::Press));assert_eq!(b.change(1,272,true),None);assert_eq!(b.change(1,272,false),Some(Signal::Release));}
     #[test]fn overlapping(){let mut b=Buttons::default();assert_eq!(b.change(1,272,true),Some(Signal::Press));assert_eq!(b.change(2,272,true),Some(Signal::Cancel));assert_eq!(b.change(1,272,false),None);assert_eq!(b.change(2,272,false),None);assert_eq!(b.change(2,272,true),Some(Signal::Press));}
     #[test]fn removal(){let mut b=Buttons::default();b.change(1,272,true);assert_eq!(b.remove(1),Some(Signal::Cancel));assert!(b.held.is_empty());}

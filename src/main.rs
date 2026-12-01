@@ -1,20 +1,22 @@
+mod cursor;
 mod dwell;
 mod geometry;
 mod ipc;
 mod preview;
+mod sampling;
 
 use dwell::Dwell;
+use sampling::Sampling;
 use geometry::{detect, target, Rect, Zone};
 use std::{env, io, time::{Duration,Instant}};
 
 const VERSION:&str=env!("CARGO_PKG_VERSION");
-const PREVIEW_INTERVAL:Duration=Duration::from_millis(60);
 const SETTLE:Duration=Duration::from_millis(80);
 const MAX_DRAG:Duration=Duration::from_secs(120);
-const HELP:&str="swaysnap 0.3.3 — edge snapping for floating Sway windows\n\
+const HELP:&str="swaysnap 0.3.6 — edge snapping for floating Sway windows\n\
 Usage:\n  swaysnap --check\n  swaysnap [--debug] [--dry-run] [--tile]\n\
-Options:\n  --dwell-ms N      Initial continuous edge hold in ms (default 400; 0..5000)\n  --threshold N     Edge tolerance in logical pixels (default 20)\n  --margin N        Outer placement margin (default 0)\n  --gap N           Gap between snapped halves/quarters (default 0)\n  --inset-left N    Extra left placement inset (default 0)\n  --inset-right N   Extra right placement inset (default 0)\n  --inset-top N     Extra top placement inset (default 0)\n  --inset-bottom N  Extra bottom placement inset (default 0)\n  --tile            Switch floating off at any snap zone (experimental)\n  --allow-scratchpad-tile  Allow tiling to remove visible scratchpad membership\n  --no-preview      Do not display the overlay\n  --dry-run         Report the planned action without changing windows\n  --debug           Report drag detection and geometry\n  --version         Print version\n  --help            Print this help\n\
-Run as your normal Sway user; reads button tokens from swaysnap-input on stdin.\n";
+Options:\n  --dwell-ms N      Initial continuous edge hold in ms (default 400; 0..5000)\n  --threshold N     Cursor edge zone width in logical pixels (default 20)\n  --margin N        Outer placement margin (default 0)\n  --gap N           Gap between snapped halves/quarters (default 0)\n  --inset-left N    Extra left placement inset (default 0)\n  --inset-right N   Extra right placement inset (default 0)\n  --inset-top N     Extra top placement inset (default 0)\n  --inset-bottom N  Extra bottom placement inset (default 0)\n  --tile            Switch floating off at any snap zone (experimental)\n  --allow-scratchpad-tile  Allow tiling to remove visible scratchpad membership\n  --no-preview      Do not display the overlay\n  --dry-run         Report the planned action without changing windows\n  --debug           Report drag detection and geometry\n  --version         Print version\n  --help            Print this help\n\
+Run as your normal Sway user; reads button and motion tokens from swaysnap-input on stdin.\n";
 
 #[derive(Debug,PartialEq,Eq)]
 enum Action { Help, Version, Check, Run }
@@ -54,13 +56,13 @@ fn parse(args:impl IntoIterator<Item=String>)->io::Result<Options> {
     Ok(opt)
 }
 
-struct Drag { before:Vec<ipc::Window>, started:Instant, dwell:Dwell<ZoneKey> }
+struct Drag { before:Vec<ipc::Window>, started:Instant, dwell:Dwell<ZoneKey>, sampling:Sampling }
 fn debug(opt:&Options,msg:std::fmt::Arguments<'_>){if opt.debug{eprintln!("[DEBUG] {msg}");}}
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Plan {window:ipc::Window, zone:Zone, rect:Option<Rect>}
-fn plan(drag:&Drag,opt:&Options,report:bool)->io::Result<Option<Plan>> {
+fn plan(client:&mut ipc::Client,drag:&Drag,opt:&Options,report:bool, cursor:impl FnOnce()->io::Result<Option<cursor::Position>>)->io::Result<Option<Plan>> {
     if drag.started.elapsed()>MAX_DRAG {return Ok(None);}
-    let after=ipc::snapshot()?;
+    let after=client.snapshot()?;
     if report {
         for w in &after {debug(opt,format_args!("release candidate id={} output={} rect={:?} focused={} scratchpad={}",w.id,w.output,w.rect,w.focused,w.scratchpad));}
     }
@@ -68,7 +70,12 @@ fn plan(drag:&Drag,opt:&Options,report:bool)->io::Result<Option<Plan>> {
         Ok(pair)=>pair,
         Err(reason)=>{if report{debug(opt,format_args!("skip: {reason}"));}return Ok(None);}
     };
-    let zone=detect(old.rect,new.rect,new.output_rect,opt.threshold);
+    let Some(pos)=cursor()? else{return Ok(None)};
+    // Do not place on the wrong output during a workspace transition.
+    if pos.output!=new.output {return Ok(None);}
+    let Some(point)=pos.logical(new.output_rect) else{return Ok(None)};
+    let zone=detect(point,new.output_rect,opt.threshold);
+    debug(opt,format_args!("cursor output={} logical=({}, {}) zone={zone:?}",pos.output,point.x,point.y));
     if report {debug(opt,format_args!("move id={} output={} -> {}; before={:?}; after={:?}; screen={:?}; workspace={:?}; zone={zone:?}",new.id,old.output,new.output,old.rect,new.rect,new.output_rect,new.area));}
     let Some(zone)=zone else{return Ok(None)};
     if (opt.tile || zone==Zone::Top) && new.scratchpad && !opt.allow_scratchpad_tile {
@@ -107,14 +114,14 @@ fn same_contact(a:&ZoneKey,b:&ZoneKey)->bool {
         _ => false,
     }
 }
-fn finish(drag:Drag,armed:ZoneKey,opt:&Options)->io::Result<()> {
-    let Some(p)=plan(&drag,opt,true)? else{debug(opt,format_args!("no snap action"));return Ok(())};
+fn finish(client:&mut ipc::Client,drag:Drag,armed:ZoneKey,opt:&Options,position:cursor::Position)->io::Result<()> {
+    let Some(p)=plan(client,&drag,opt,true,||Ok(Some(position)))? else{debug(opt,format_args!("no snap action"));return Ok(())};
     if zone_key(&p)!=armed {debug(opt,format_args!("no snap action: zone changed after last armed sample"));return Ok(());}
     eprintln!("[INFO] window={} zone={:?} target={:?} mode={}{}",p.window.id,p.zone,p.rect,if p.rect.is_none(){"tile"}else{"snap"},if opt.dry_run{" (dry-run)"}else{""});
     if !opt.dry_run {
-        let latest=ipc::snapshot()?;
+        let latest=client.snapshot()?;
         if !latest.iter().any(|w|w==&p.window) {eprintln!("[WARN] window changed before snap; skipped");return Ok(());}
-        ipc::command(p.window.id,p.rect)?;
+        client.command(p.window.id,p.rect)?;
         eprintln!("[INFO] Sway accepted placement command");
     }
     Ok(())
@@ -124,17 +131,24 @@ fn run(opt:&Options)->io::Result<()> {
     if unsafe{libc::geteuid()}==0 {return Err(invalid("run swaysnap as the Sway user, not root"));}
     if unsafe{libc::isatty(libc::STDIN_FILENO)}==1 {return Err(invalid("pipe swaysnap-input into swaysnap; see README"));}
     let mut input=Vec::new();
-    let initial=ipc::snapshot()?;
+    let mut client=ipc::Client::default();
+    let initial=client.snapshot()?;
+    cursor::Cursor::check()?;
     eprintln!("[INFO] swaysnap {VERSION}; input=libinput broker (stdin)");
     eprintln!("[INFO] ready; visible floating windows={}; threshold={}px; dwell={}ms; dry-run={}; Ctrl+C to stop",initial.len(),opt.threshold,opt.dwell.as_millis(),opt.dry_run);
     let mut drag:Option<Drag>=None;
-    let mut pending:Option<(Drag,ZoneKey,Instant)>=None;
+    let mut pending:Option<(Drag,ZoneKey,Instant,cursor::Position)>=None;
+    let mut session:Option<preview::Session>=None;
+    let mut pointer=cursor::Cursor::default();
     let mut overlay:Option<preview::Preview>=None;
     let mut shown:Option<preview::Spec>=None;
     let mut preview_disabled=opt.no_preview;
-    let mut next_preview=Instant::now();
+    let mut broker_ready=false;
     loop {
-        let deadline=pending.as_ref().map(|(_,_,at)|*at).or_else(|| if drag.is_some(){Some(next_preview)}else{None});
+        let deadline=pending.as_ref().map(|(_,_,at,_)|*at).or_else(|| drag.as_ref().map(|d| {
+            let expires=d.started+MAX_DRAG;
+            d.sampling.deadline().map_or(expires, |at| at.min(expires))
+        }));
         let timeout=deadline.map(|at|at.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128-1) as i32 + 1).unwrap_or(-1);
         let mut fd=libc::pollfd{fd:libc::STDIN_FILENO,events:libc::POLLIN,revents:0};
         // SAFETY: fd points to a live pollfd for exactly one descriptor.
@@ -149,32 +163,43 @@ fn run(opt:&Options)->io::Result<()> {
             input.extend_from_slice(&buf[..len as usize]);
             while let Some(end)=input.iter().position(|&b|b==b'\n') {
                 let line:Vec<u8>=input.drain(..=end).collect();
+                if !broker_ready {
+                    if line.as_slice()!=b"ready-v2\n" {return Err(invalid("input protocol mismatch; use swaysnap-input 0.3.4 or newer with protocol v2"));}
+                    broker_ready=true;
+                    continue;
+                }
                 match line.as_slice(){
-                    b"press\n"=>{pending=None;drag=None;drop(overlay.take());shown=None;next_preview=Instant::now()+PREVIEW_INTERVAL;match ipc::snapshot(){
-                        Ok(before) if !before.is_empty()=>{debug(opt,format_args!("left press; candidates={}",before.len()));for w in &before {debug(opt,format_args!("press candidate id={} output={} rect={:?} focused={} scratchpad={}",w.id,w.output,w.rect,w.focused,w.scratchpad));}drag=Some(Drag{before,started:Instant::now(),dwell:Dwell::new(opt.dwell,same_contact)});},
+                    b"motion\n"=>{if let Some(d)=drag.as_mut(){d.sampling.motion(Instant::now());}},
+                    b"press\n"=>{pending=None;drag=None;pointer=cursor::Cursor::default();drop(overlay.take());session=None;shown=None;match client.snapshot(){
+                        Ok(before) if !before.is_empty()=>{debug(opt,format_args!("left press; candidates={}",before.len()));for w in &before {debug(opt,format_args!("press candidate id={} output={} rect={:?} focused={} scratchpad={}",w.id,w.output,w.rect,w.focused,w.scratchpad));}let now=Instant::now();drag=Some(Drag{before,started:now,dwell:Dwell::new(opt.dwell,same_contact),sampling:Sampling::new(now)});},
                         Ok(_)=>debug(opt,format_args!("left press; no visible floating windows")),
                         Err(e)=>eprintln!("[WARN] cannot snapshot press: {e}"),
                     }},
-                    b"release\n"=>{drop(overlay.take());shown=None;if let Some(d)=drag.take(){
+                    b"release\n"=>{drop(overlay.take());session=None;shown=None;if let Some(d)=drag.take(){
                         if let Some(armed)=d.dwell.armed(Instant::now()).cloned() {
                             debug(opt,format_args!("left release; zone armed; waiting for compositor geometry"));
-                            pending=Some((d,armed,Instant::now()+SETTLE));
+                            // Freeze the cursor at release, not after the geometry settle delay.
+                            match pointer.sample(){
+                                Ok(Some(position))=>pending=Some((d,armed,Instant::now()+SETTLE,position)),
+                                Ok(None)=>debug(opt,format_args!("no cursor at release; no snap")),
+                                Err(e)=>eprintln!("[WARN] cursor unavailable at release: {e}"),
+                            }
                         } else {debug(opt,format_args!("left release; no armed zone; no snap action"));}
-                    }},
-                    b"cancel\n"=>{drag=None;pending=None;drop(overlay.take());shown=None;debug(opt,format_args!("broker cancelled drag"));},
+                    }pointer=cursor::Cursor::default();},
+                    b"cancel\n"=>{drag=None;pending=None;pointer=cursor::Cursor::default();drop(overlay.take());session=None;shown=None;debug(opt,format_args!("broker cancelled drag"));},
                     _=>return Err(invalid("invalid input broker token")),
                 }
             }
             if input.len()>16{return Err(invalid("input broker token too long"));}
         }
-        // While a drag is active, sample at most ~17 times per second.
-        // No geometry polling or overlay connection while idle.
-        // Dwell sampling is required even with --no-preview or if rendering fails.
-        if drag.is_some() && Instant::now()>=next_preview {
-            let d=drag.as_mut().unwrap();
-            if d.started.elapsed()>MAX_DRAG {drag=None;drop(overlay.take());shown=None;}
-            else {
-                let p=match plan(d,opt,false) {
+        // Motion requests samples; an edge candidate keeps the 60 ms cadence
+        // even without motion, including --no-preview and rendering failures.
+        if drag.as_ref().is_some_and(|d| d.started.elapsed()>=MAX_DRAG) {
+            drag=None;pointer=cursor::Cursor::default();drop(overlay.take());session=None;shown=None;
+        }
+        if drag.as_ref().is_some_and(|d| d.sampling.due(Instant::now())) {
+                let d=drag.as_mut().unwrap();
+                let p=match plan(&mut client,d,opt,false,||pointer.sample()) {
                     Ok(p)=>p,
                     Err(e)=>{debug(opt,format_args!("preview plan unavailable: {e}"));None},
                 };
@@ -190,18 +215,21 @@ fn run(opt:&Options)->io::Result<()> {
                     drop(overlay.take());
                     shown=None;
                     if let Some(spec)=spec {
-                        match preview::Preview::show(&spec) {
+                        let result=(|| {
+                            if session.is_none(){session=Some(preview::Session::new()?);}
+                            session.as_mut().unwrap().show(&spec)
+                        })();
+                        match result {
                             Ok(p)=>{debug(opt,format_args!("preview: {spec:?}"));overlay=Some(p);shown=Some(spec);},
-                            Err(e)=>{eprintln!("[WARN] preview unavailable: {e}; preview disabled until restart");preview_disabled=true;},
+                            Err(e)=>{eprintln!("[WARN] preview unavailable: {e}; preview disabled until restart");preview_disabled=true;session=None;},
                         }
                     }
                 }
-            }
-            next_preview=Instant::now()+PREVIEW_INTERVAL;
+                d.sampling.sampled(Instant::now(),p.is_some());
         }
-        if pending.as_ref().is_some_and(|(_,_,at)|Instant::now()>=*at) {
-            let (d,armed,_)=pending.take().unwrap();
-            if let Err(e)=finish(d,armed,opt){eprintln!("[WARN] snap skipped: {e}");}
+        if pending.as_ref().is_some_and(|(_,_,at,_)|Instant::now()>=*at) {
+            let (d,armed,_,position)=pending.take().unwrap();
+            if let Err(e)=finish(&mut client,d,armed,opt,position){eprintln!("[WARN] snap skipped: {e}");}
         }
     }
 }
@@ -210,7 +238,7 @@ fn main()->io::Result<()> {
     match &opt.action {
         Action::Help=>{print!("{HELP}");Ok(())},
         Action::Version=>{println!("swaysnap {VERSION}");Ok(())},
-        Action::Check=>{let windows=ipc::snapshot()?;println!("Sway IPC OK; visible floating windows={}",windows.len());for w in windows {println!("id={} rect={:?} workspace={} area={:?} output={} output_rect={:?} focused={} scratchpad={}",w.id,w.rect,w.workspace,w.area,w.output,w.output_rect,w.focused,w.scratchpad);}Ok(())},
+        Action::Check=>{cursor::Cursor::check()?;println!("Wayland cursor capture OK");let windows=ipc::Client::default().snapshot()?;println!("Sway IPC OK; visible floating windows={}",windows.len());for w in windows {println!("id={} rect={:?} workspace={} area={:?} output={} output_rect={:?} focused={} scratchpad={}",w.id,w.rect,w.workspace,w.area,w.output,w.output_rect,w.focused,w.scratchpad);}Ok(())},
         Action::Run=>run(&opt),
     }
 }

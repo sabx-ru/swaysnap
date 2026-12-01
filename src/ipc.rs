@@ -4,64 +4,106 @@ use std::{env, io::{self, Read, Write}, os::unix::net::UnixStream, time::Duratio
 
 const MAGIC: &[u8;6] = b"i3-ipc";
 fn bad(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData,msg) }
-fn request(kind: u32, body: &str) -> io::Result<Value> {
-    let path = env::var_os("SWAYSOCK").ok_or_else(|| io::Error::other("SWAYSOCK is not set; run inside Sway"))?;
-    let mut s = UnixStream::connect(path)?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    s.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let len=u32::try_from(body.len()).map_err(|_|bad("IPC request too long"))?;
-    s.write_all(MAGIC)?;
-    s.write_all(&len.to_ne_bytes())?;
-    s.write_all(&kind.to_ne_bytes())?;
-    s.write_all(body.as_bytes())?;
-    let mut header=[0u8;14];
-    s.read_exact(&mut header)?;
-    if &header[..6]!=MAGIC { return Err(bad("invalid IPC magic")); }
-    let len=u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
-    let response=u32::from_ne_bytes(header[10..14].try_into().unwrap());
-    if response!=kind || len>32*1024*1024 { return Err(bad("unexpected IPC reply")); }
-    let mut bytes=vec![0;len];
-    s.read_exact(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+// One request/reply stream, no subscriptions. A failed exchange invalidates
+// framing. Retry only on the NEXT request, never replay a placement command.
+#[derive(Default)]
+pub struct Client { stream: Option<UnixStream>, bytes: Vec<u8> }
+impl Client {
+    fn connect(&mut self) -> io::Result<()> {
+        if self.stream.is_none() {
+            let path = env::var_os("SWAYSOCK").ok_or_else(|| io::Error::other("SWAYSOCK is not set; run inside Sway"))?;
+            let s = UnixStream::connect(path)?;
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
+            s.set_write_timeout(Some(Duration::from_secs(2)))?;
+            self.stream=Some(s);
+        }
+        Ok(())
+    }
+    fn exchange(&mut self, kind:u32, body:&str) -> io::Result<()> {
+        self.connect()?;
+        let s=self.stream.as_mut().unwrap();
+        let len=u32::try_from(body.len()).map_err(|_|bad("IPC request too long"))?;
+        let mut header=[0u8;14];
+        header[..6].copy_from_slice(MAGIC);
+        header[6..10].copy_from_slice(&len.to_ne_bytes());
+        header[10..14].copy_from_slice(&kind.to_ne_bytes());
+        s.write_all(&header)?;
+        if !body.is_empty(){s.write_all(body.as_bytes())?;}
+        s.read_exact(&mut header)?;
+        if &header[..6]!=MAGIC {return Err(bad("invalid IPC magic"));}
+        let len=u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
+        let response=u32::from_ne_bytes(header[10..14].try_into().unwrap());
+        if response!=kind || len>32*1024*1024 {return Err(bad("unexpected IPC reply"));}
+        self.bytes.resize(len,0);
+        s.read_exact(&mut self.bytes)?;
+        Ok(())
+    }
+    fn request<T:serde::de::DeserializeOwned>(&mut self,kind:u32,body:&str)->io::Result<T>{
+        let result=self.exchange(kind,body).and_then(|()|serde_json::from_slice(&self.bytes).map_err(io::Error::other));
+        if result.is_err(){self.stream=None;}
+        // Keep the usual small allocation, but do not pin a huge reply indefinitely.
+        if self.bytes.capacity()>1024*1024 {self.bytes=Vec::new();}
+        result
+    }
+    pub fn snapshot(&mut self)->io::Result<Vec<Window>> {
+        let tree:Tree=self.request(4,"")?;
+        Ok(collect(&tree))
+    }
+    pub fn command(&mut self,id:u64,rect:Option<Rect>)->io::Result<()> {
+        let cmd=match rect {
+            Some(r)=>format!("[con_id={id} floating] resize set width {} px height {} px, move absolute position {} px {} px",r.w,r.h,r.x,r.y),
+            None=>format!("[con_id={id} floating] floating disable"),
+        };
+        let result:Value=self.request(0,&cmd)?;
+        let replies=result.as_array().ok_or_else(||bad("invalid command reply"))?;
+        if replies.is_empty() || replies.iter().any(|r|r["success"].as_bool()!=Some(true)) {
+            return Err(io::Error::other(format!("Sway rejected command: {result}")));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Window { pub id:u64, pub rect:Rect, pub area:Rect, pub workspace:u64, pub focused:bool, pub output:String, pub output_rect:Rect, pub scratchpad:bool }
-fn arr(v:&Value) -> impl Iterator<Item=&Value> { v.as_array().into_iter().flatten() }
-fn collect(tree:&Value) -> Vec<Window> {
+// Deserialize only the fields and tree levels that affect placement. Serde
+// skips unrelated attributes and the entire tiled subtree without building Values.
+#[derive(serde::Deserialize,Default)]
+#[serde(default)]
+struct Tree { nodes:Vec<Output> }
+#[derive(serde::Deserialize,Default)]
+#[serde(default)]
+struct Output { #[serde(rename="type")] kind:String, name:Option<String>, active:Option<bool>, current_workspace:Option<String>, rect:Option<RawRect>, nodes:Vec<Workspace> }
+#[derive(serde::Deserialize,Default)]
+#[serde(default)]
+struct Workspace { #[serde(rename="type")] kind:String, name:Option<String>, id:Option<u64>, rect:Option<RawRect>, floating_nodes:Vec<Floating> }
+#[derive(serde::Deserialize,Default)]
+#[serde(default)]
+struct Floating { #[serde(rename="type")] kind:String, id:Option<u64>, rect:Option<RawRect>, focused:Option<bool>, visible:Option<bool>, fullscreen_mode:Option<i64>, sticky:Option<bool>, scratchpad_state:Option<String>, nodes:Vec<serde::de::IgnoredAny>, floating_nodes:Vec<serde::de::IgnoredAny> }
+#[derive(serde::Deserialize)]
+struct RawRect { x:i32,y:i32,width:i32,height:i32 }
+impl RawRect {
+    fn valid(&self)->Option<Rect>{
+        let r=Rect{x:self.x,y:self.y,w:self.width,h:self.height};
+        (r.x.abs_diff(0)<=1_000_000 && r.y.abs_diff(0)<=1_000_000 && (1..=100_000).contains(&r.w) && (1..=100_000).contains(&r.h)).then_some(r)
+    }
+}
+fn collect(tree:&Tree)->Vec<Window>{
     let mut result=Vec::new();
-    for output in arr(&tree["nodes"]) {
-        if output["type"]!="output" || output["name"]=="__i3" || output["active"].as_bool()==Some(false) { continue; }
-        let Some(current)=output["current_workspace"].as_str() else {continue};
-        let (Some(output_name),Some(output_rect))=(output["name"].as_str(),Rect::from_json(&output["rect"])) else {continue};
-        for ws in arr(&output["nodes"]) {
-            if ws["type"]!="workspace" || ws["name"]=="__i3_scratch" || ws["name"].as_str()!=Some(current) {continue;}
-            let (Some(area),Some(workspace))=(Rect::from_json(&ws["rect"]),ws["id"].as_u64()) else {continue};
-            for node in arr(&ws["floating_nodes"]) {
-                // Only top-level individual windows; skip groups, fullscreen and sticky windows.
-                if node["type"]!="floating_con" || node["fullscreen_mode"].as_i64().unwrap_or(0)!=0
-                    || node["sticky"].as_bool().unwrap_or(false)
-                    || arr(&node["nodes"]).next().is_some() || arr(&node["floating_nodes"]).next().is_some()
-                    || node["visible"].as_bool()==Some(false) {continue;}
-                let (Some(id),Some(rect))=(node["id"].as_u64(),Rect::from_json(&node["rect"])) else {continue};
-                result.push(Window{id,rect,area,workspace,focused:node["focused"].as_bool().unwrap_or(false),output:output_name.to_owned(),output_rect,scratchpad:node["scratchpad_state"].as_str().is_some_and(|s|s!="none")});
+    for output in &tree.nodes {
+        if output.kind!="output" || output.name.as_deref()==Some("__i3") || output.active==Some(false){continue;}
+        let Some(current)=output.current_workspace.as_deref() else{continue};
+        let (Some(name),Some(output_rect))=(output.name.as_deref(),output.rect.as_ref().and_then(RawRect::valid)) else{continue};
+        for ws in &output.nodes {
+            if ws.kind!="workspace" || ws.name.as_deref()==Some("__i3_scratch") || ws.name.as_deref()!=Some(current){continue;}
+            let (Some(area),Some(workspace))=(ws.rect.as_ref().and_then(RawRect::valid),ws.id) else{continue};
+            for node in &ws.floating_nodes {
+                if node.kind!="floating_con" || node.fullscreen_mode.unwrap_or(0)!=0 || node.sticky.unwrap_or(false) || !node.nodes.is_empty() || !node.floating_nodes.is_empty() || node.visible==Some(false){continue;}
+                let (Some(id),Some(rect))=(node.id,node.rect.as_ref().and_then(RawRect::valid)) else{continue};
+                result.push(Window{id,rect,area,workspace,focused:node.focused.unwrap_or(false),output:name.to_owned(),output_rect,scratchpad:node.scratchpad_state.as_deref().is_some_and(|s|s!="none")});
             }
         }
     }
     result
-}
-pub fn snapshot() -> io::Result<Vec<Window>> { Ok(collect(&request(4,"" )?)) }
-pub fn command(id:u64, rect:Option<Rect>) -> io::Result<()> {
-    let cmd=match rect {
-        Some(r)=>format!("[con_id={id} floating] resize set width {} px height {} px, move absolute position {} px {} px",r.w,r.h,r.x,r.y),
-        None=>format!("[con_id={id} floating] floating disable"),
-    };
-    let result=request(0,&cmd)?;
-    let replies=result.as_array().ok_or_else(||bad("invalid command reply"))?;
-    if replies.is_empty() || replies.iter().any(|r|r["success"].as_bool()!=Some(true)) {
-        return Err(io::Error::other(format!("Sway rejected command: {result}")));
-    }
-    Ok(())
 }
 
 // The same visible focused container must exist at press and release. A
@@ -90,8 +132,20 @@ mod tests {
             {"type":"workspace","id":1,"name":"1","rect":{"x":0,"y":0,"width":1000,"height":800},"floating_nodes":[win(10,true)]},
             {"type":"workspace","id":2,"name":"2","rect":{"x":0,"y":0,"width":1000,"height":800},"floating_nodes":[win(11,false)]}
         ]}]});
-        let list=collect(&tree);
+        let list=collect(&serde_json::from_value(tree).unwrap());
         assert_eq!(list.len(),1); assert_eq!(list[0].id,10); assert!(list[0].focused);
+    }
+    #[test] fn selective_tree_skips_unrelated_and_ineligible_nodes() {
+        let r=json!({"x":0,"y":0,"width":800,"height":600});
+        let window=|id|json!({"id":id,"type":"floating_con","rect":r.clone()});
+        let mut grouped=window(2);grouped["nodes"]=json!([{"type":"con","unrelated":[1,2,3]}]);
+        let mut fullscreen=window(3);fullscreen["fullscreen_mode"]=json!(1);
+        let mut sticky=window(4);sticky["sticky"]=json!(true);
+        let mut invalid=window(5);invalid["rect"]["width"]=json!(0);
+        let tree=json!({"nodes":[{"type":"output","name":"A","rect":r.clone(),"current_workspace":"1","nodes":[{"type":"workspace","name":"1","id":10,"rect":r.clone(),"nodes":[{"huge_unknown_subtree":[{"name":"ignored"}]}],"floating_nodes":[window(1),grouped,fullscreen,sticky,invalid]}]}]});
+        let parsed:Tree=serde_json::from_slice(&serde_json::to_vec(&tree).unwrap()).unwrap();
+        let windows=collect(&parsed);
+        assert_eq!(windows.len(),1);assert_eq!(windows[0].id,1);
     }
     #[test] fn move_candidate() {
         let r=Rect{x:10,y:20,w:300,h:400};
@@ -111,7 +165,7 @@ mod tests {
           {"type":"output","name":"DP-6","current_workspace":"1","rect":rect(0,0,1920,1200),"nodes":[{"type":"workspace","id":49,"name":"1","rect":rect(0,0,1920,1200),"floating_nodes":[win(60,true,"none"),win(33,true,"fresh"),win(70,false,"changed")]}]},
           {"type":"output","name":"eDP-1","current_workspace":"2","rect":rect(0,1200,1920,1080),"nodes":[{"type":"workspace","id":19,"name":"2","rect":rect(0,1200,1920,1080),"floating_nodes":[]}]}
         ]});
-        let windows=collect(&tree);
+        let windows=collect(&serde_json::from_value(tree).unwrap());
         assert_eq!(windows.len(),2);
         let foot=windows.iter().find(|w|w.id==33).unwrap();
         assert!(foot.scratchpad && foot.focused);
